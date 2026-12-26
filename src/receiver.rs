@@ -21,9 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::HRESULT,
+    core::{HRESULT, HSTRING},
     Devices::WiFiDirect::*,
-    Foundation::{AsyncStatus, TypedEventHandler},
+    Foundation::{AsyncStatus, IAsyncOperation, TypedEventHandler},
     Win32::{
         Foundation::{
             ERROR_DEVICE_ENUMERATION_ERROR, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_TIMEOUT,
@@ -478,6 +478,46 @@ fn pairing_error(
 // own 30-second association timeout. Don't re-advertise during that attempt.
 const WIFI_DIRECT_TIMEOUT: Duration = Duration::from_secs(45);
 
+fn wait_operation<T: windows::core::RuntimeType>(
+    state: &AppState,
+    operation: &IAsyncOperation<T>,
+    deadline: Instant,
+) -> Result<AsyncStatus> {
+    loop {
+        let status = operation.Status()?;
+        if status != AsyncStatus::Started {
+            return Ok(status);
+        }
+        if stopping(state) {
+            operation.Cancel()?;
+            bail!("The Wi-Fi Direct connection was cancelled");
+        }
+        if Instant::now() >= deadline {
+            operation.Cancel()?;
+            return Err(WifiDirectFailure::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn device_from_id(state: &AppState, id: &HSTRING, deadline: Instant) -> Result<WiFiDirectDevice> {
+    let operation = WiFiDirectDevice::FromIdAsync(id)
+        .map_err(|error| WifiDirectFailure::Start(error.code()))?;
+    let status = wait_operation(state, &operation, deadline)?;
+    match operation.GetResults() {
+        Ok(result) => Ok(result),
+        Err(error) => Err(pairing_error(status, operation.ErrorCode()?, error.code())),
+    }
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<WifiDirectFailure>(),
+        Some(WifiDirectFailure::Start(code) | WifiDirectFailure::Operation(_, code))
+            if *code == ERROR_NOT_FOUND.to_hresult()
+    )
+}
+
 fn open_phone(
     state: &AppState,
     request: &WiFiDirectConnectionRequest,
@@ -495,34 +535,96 @@ fn open_phone(
         }
     };
     state.set_phase(Phase::Connecting(name));
+    // Best-effort diagnostics: pairing state decides whether the
+    // ERROR_NOT_FOUND fallback below may call PairAsync.
+    let (is_paired, can_pair) = match information.Pairing() {
+        Ok(pairing) => {
+            let is_paired = pairing.IsPaired().ok();
+            let can_pair = pairing.CanPair().ok();
+            state.log(format!(
+                "Phone pairing state: IsPaired={is_paired:?}, CanPair={can_pair:?}"
+            ));
+            (is_paired, can_pair)
+        }
+        Err(error) => {
+            state.log(format!(
+                "Windows could not read the phone pairing state: {error}"
+            ));
+            (None, None)
+        }
+    };
     if stopping(state) {
         bail!("The Wi-Fi Direct connection was cancelled");
     }
     if Instant::now() >= deadline {
         return Err(WifiDirectFailure::TimedOut.into());
     }
+    let id = information.Id()?;
     // FromIdAsync handles pairing for an incoming invitation. Starting a
-    // separate PairAsync here can reject an otherwise valid request.
-    let operation = WiFiDirectDevice::FromIdAsync(&information.Id()?)
-        .map_err(|error| WifiDirectFailure::Start(error.code()))?;
-    let status = loop {
-        let status = operation.Status()?;
-        if status != AsyncStatus::Started {
-            break status;
+    // separate PairAsync first can reject an otherwise valid request, so
+    // pairing is only a fallback after ERROR_NOT_FOUND (the inviting peer
+    // was not found, e.g. a stale/unpaired device entry).
+    let first_error = match device_from_id(state, &id, deadline) {
+        Ok(device) => return Ok(device),
+        Err(error) => error,
+    };
+    if !is_not_found(&first_error) {
+        return Err(first_error);
+    }
+    state.log(format!(
+        "Wi-Fi Direct lookup failed with ERROR_NOT_FOUND ({first_error:#}); trying pairing fallback"
+    ));
+    if is_paired == Some(true) {
+        state.log("Phone is already paired; skipping PairAsync");
+    } else if can_pair != Some(true) {
+        state.log("Phone cannot pair (CanPair is not true); skipping PairAsync");
+    } else {
+        match information
+            .Pairing()
+            .and_then(|pairing| pairing.PairAsync())
+        {
+            Ok(operation) => {
+                // Cancellation/timeout propagate; other pairing failures
+                // are logged and the FromIdAsync retry still runs.
+                let status = wait_operation(state, &operation, deadline)?;
+                match operation.GetResults() {
+                    Ok(result) => match result.Status() {
+                        Ok(pairing_status) => state.log(format!(
+                            "PairAsync finished: operation status {}, pairing status {}",
+                            status.0, pairing_status.0
+                        )),
+                        Err(error) => state.log(format!(
+                            "PairAsync finished but its status could not be read: {error}"
+                        )),
+                    },
+                    Err(error) => state.log(format!("PairAsync failed: {error}")),
+                }
+            }
+            Err(error) => state.log(format!("Could not start PairAsync: {error}")),
         }
+    }
+    // Give Windows a moment to register the (possibly newly paired) peer
+    // before looking it up again, without outliving the deadline.
+    let retry_at = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < retry_at {
         if stopping(state) {
-            operation.Cancel()?;
             bail!("The Wi-Fi Direct connection was cancelled");
         }
         if Instant::now() >= deadline {
-            operation.Cancel()?;
             return Err(WifiDirectFailure::TimedOut.into());
         }
-        thread::sleep(Duration::from_millis(30));
-    };
-    match operation.GetResults() {
-        Ok(result) => Ok(result),
-        Err(error) => Err(pairing_error(status, operation.ErrorCode()?, error.code())),
+        thread::sleep(Duration::from_millis(50));
+    }
+    state.log("Retrying Wi-Fi Direct lookup after ERROR_NOT_FOUND");
+    match device_from_id(state, &id, deadline) {
+        Ok(device) => {
+            state.log("Wi-Fi Direct lookup succeeded on retry");
+            Ok(device)
+        }
+        Err(error) => {
+            state.log(format!("Wi-Fi Direct lookup retry failed: {error:#}"));
+            Err(error)
+        }
     }
 }
 

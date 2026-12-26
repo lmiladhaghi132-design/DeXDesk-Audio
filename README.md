@@ -113,7 +113,7 @@ These translations can behave differently from a physical mouse in some apps.
 Clipboard synchronization, USB transport, and file transfer are not
 implemented in this release.
 
-Audio is implemented in this fork (version 0.2.0, "DeXDesk Audio"): the
+Audio is implemented in this fork (version 0.2.1, "DeXDesk Audio"): the
 phone's LPCM audio (48 kHz, 16-bit, stereo) is demuxed from the MPEG-TS
 stream and played through WASAPI on the PC's default output device. Other
 audio codecs (AAC, AC-3, ...) are not decoded; if the phone sends one, it
