@@ -1512,6 +1512,9 @@ fn video_worker(
                             }
                         }
                     }
+                    if let Some(debug) = demux.take_audio_debug() {
+                        state.log(debug);
+                    }
                     if !unsupported_audio_logged {
                         if let Some(kind) = demux.unsupported_audio() {
                             unsupported_audio_logged = true;

@@ -8,6 +8,7 @@ pub struct TransportStream {
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
     unsupported_audio: Option<u8>,
+    audio_debug: Option<String>,
     video: PesAssembler,
     audio: PesAssembler,
 }
@@ -142,12 +143,14 @@ fn is_audio_stream_id(id: u8) -> bool {
 }
 
 /// Convert one WFD LPCM PES payload to little-endian PCM. The payload starts
-/// with a 7-byte header (sub-stream id 0xa0, frame header) followed by
-/// big-endian 16-bit samples. Payloads without that header are treated as
-/// raw big-endian samples.
+/// with a 4-byte private-stream header (sub-stream id 0xa0, frame-header
+/// count, first-access-unit pointer) followed by big-endian 16-bit samples.
+/// Stripping more than those 4 bytes misaligns every sample and turns the
+/// audio into static. Payloads without that header are treated as raw
+/// big-endian samples.
 fn lpcm_to_le(payload: &[u8]) -> Vec<u8> {
-    let samples = if payload.len() >= 7 && payload[0] & 0xf0 == 0xa0 {
-        &payload[7..]
+    let samples = if payload.len() >= 4 && payload[0] & 0xf0 == 0xa0 {
+        &payload[4..]
     } else {
         payload
     };
@@ -257,6 +260,18 @@ impl TransportStream {
                 ) {
                     Ok(done) => {
                         for (bytes, discontinuity) in done {
+                            if self.audio_debug.is_none() {
+                                let prefix: Vec<String> = bytes
+                                    .iter()
+                                    .take(24)
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect();
+                                self.audio_debug = Some(format!(
+                                    "First audio PES payload: {} bytes, starts {}",
+                                    bytes.len(),
+                                    prefix.join(" ")
+                                ));
+                            }
                             let pcm = lpcm_to_le(&bytes);
                             if !pcm.is_empty() {
                                 frames.push(ElementaryFrame {
@@ -278,6 +293,11 @@ impl TransportStream {
     /// one and no LPCM stream is present.
     pub fn unsupported_audio(&self) -> Option<u8> {
         self.unsupported_audio
+    }
+
+    /// One-line description of the first audio PES payload, for diagnostics.
+    pub fn take_audio_debug(&mut self) -> Option<String> {
+        self.audio_debug.take()
     }
 
     pub fn flush(&mut self) -> Result<Option<ElementaryFrame>> {
@@ -380,10 +400,11 @@ mod tests {
             audio_pid: Some(0x1100),
             ..Default::default()
         };
-        // PES header (9 bytes, no extension), 7-byte WFD LPCM header, then
-        // two big-endian stereo frames: L=0x0102 R=0x0304, L=0x0506 R=0x0708.
-        let payload: [u8; 7 + 8] = [
-            0xa0, 0x06, 0x00, 0x07, 0x00, 0x01, 0x80, // WFD LPCM header
+        // PES header (9 bytes, no extension), 4-byte private-stream header,
+        // then two big-endian stereo frames: L=0x0102 R=0x0304, L=0x0506
+        // R=0x0708.
+        let payload: [u8; 4 + 8] = [
+            0xa0, 0x06, 0x00, 0x04, // private-stream header
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
         ];
         let mut pes = vec![0, 0, 1, 0xbd, 0, (3 + payload.len()) as u8, 0x80, 0, 0];
@@ -403,7 +424,7 @@ mod tests {
             audio_pid: Some(0x1100),
             ..Default::default()
         };
-        let payload: [u8; 7 + 4] = [0xa0, 0x06, 0x00, 0x07, 0x00, 0x01, 0x80, 0, 1, 0, 2];
+        let payload: [u8; 4 + 4] = [0xa0, 0x06, 0x00, 0x04, 0, 1, 0, 2];
         let mut pes = vec![0, 0, 1, 0xbd, 0, (3 + payload.len()) as u8, 0x80, 0, 0];
         pes.extend_from_slice(&payload);
         // Start a PES, then lose a packet (cc jumps 0 -> 2) mid-stream.
