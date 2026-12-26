@@ -1,0 +1,47 @@
+name: Build DeXDesk Audio
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (GNU toolchain)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.1-x86_64-pc-windows-gnu --profile minimal
+          rustup default 1.99.1-x86_64-pc-windows-gnu
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: Copy-Item target/release/dexdesk.exe DeXDesk-Audio.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeXDesk-Audio
+          path: DeXDesk-Audio.exe
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v0.2.0 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload v0.2.0 DeXDesk-Audio.exe --clobber
+          } else {
+            gh release create v0.2.0 DeXDesk-Audio.exe --title "DeXDesk Audio v0.2.0" --notes "Wireless Samsung DeX receiver for Windows with LPCM audio playback. Fork of DeXDesk (MIT)."
+          }
