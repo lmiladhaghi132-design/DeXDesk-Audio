@@ -9,6 +9,7 @@ pub struct TransportStream {
     audio_pid: Option<u16>,
     unsupported_audio: Option<u8>,
     audio_debug: Option<String>,
+    audio_debug_done: bool,
     video: PesAssembler,
     audio: PesAssembler,
 }
@@ -260,12 +261,13 @@ impl TransportStream {
                 ) {
                     Ok(done) => {
                         for (bytes, discontinuity) in done {
-                            if self.audio_debug.is_none() {
+                            if !self.audio_debug_done {
                                 let prefix: Vec<String> = bytes
                                     .iter()
                                     .take(24)
                                     .map(|byte| format!("{byte:02x}"))
                                     .collect();
+                                self.audio_debug_done = true;
                                 self.audio_debug = Some(format!(
                                     "First audio PES payload: {} bytes, starts {}",
                                     bytes.len(),
