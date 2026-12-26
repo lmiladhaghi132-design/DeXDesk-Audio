@@ -39,9 +39,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v0.2.2 2>$null
+          gh release view v0.2.3 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload v0.2.2 DeXDesk-Audio.exe --clobber
+            gh release upload v0.2.3 DeXDesk-Audio.exe --clobber
           } else {
-            gh release create v0.2.2 DeXDesk-Audio.exe --title "DeXDesk Audio v0.2.2" --notes "Wireless Samsung DeX receiver for Windows with LPCM audio playback. Fork of DeXDesk (MIT)."
+            gh release create v0.2.3 DeXDesk-Audio.exe --title "DeXDesk Audio v0.2.3" --notes "Wireless Samsung DeX receiver for Windows with LPCM audio playback. Fork of DeXDesk (MIT)."
           }
